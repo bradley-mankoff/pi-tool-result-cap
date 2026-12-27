@@ -1,0 +1,25 @@
+{
+  "name": "pi-tool-result-cap",
+  "version": "0.1.0",
+  "description": "A 16KB cap on pi's tool results: a larger one is stored whole in a file and the agent sees its first and last lines.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": { "extensions": ["./extensions"] },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" },
+  "scripts": {
+    "test": "node --experimental-strip-types --no-warnings --test tests/*.test.ts",
+    "lint": "oxlint .",
+    "typecheck": "tsrs -p .",
+    "check": "npm run lint && npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "0.2.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@oxlint/plugins": "1.96.0",
+    "@types/node": "22.20.7",
+    "oxlint": "1.96.0",
+    "tsrs": "7.1.0-beta.tsrs8"
+  }
+}
