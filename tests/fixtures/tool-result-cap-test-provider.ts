@@ -11,7 +11,13 @@
  *
  *   { "text": "..." }   finish with this text
  *   { "bash": "..." }   call the bash tool with this command
+ *   { "bash": { "command": "...", "timeout": 2 } }   call bash with a timeout
  *   { "read": "..." }   call the read tool with this path
+ *   { "read": { "path": "...", "offset": 3 } }   call the read tool from a line
+ *   { "read": { "path": "...", "limit": 5 } }   call the read tool for a count of lines
+ *   { "grep": { "pattern": "...", "path": "...", "limit": 5 } }   call the grep tool
+ *   { "follow": "..." }   read the path from the offset the last tool result named,
+ *                         or finish with text when it named none
  *
  * A request past the end of the array finishes with "done".
  */
@@ -24,15 +30,59 @@ const api = "tool-result-cap-test";
 const log = process.env.TOOL_RESULT_CAP_TEST_LOG ?? "/dev/null";
 const scriptPath = process.env.TOOL_RESULT_CAP_TEST_SCRIPT;
 
-type Step = { text: string } | { bash: string } | { read: string };
+type ReadCall = { path: string; offset?: number; limit?: number };
+
+type BashCall = { command: string; timeout?: number };
+
+type GrepCall = { pattern: string; path?: string; limit?: number };
+
+type Step = { text: string } | { bash: string | BashCall } | { read: string | ReadCall } | { grep: GrepCall } | { follow: string };
+
+/** Whether a parsed JSON value is one scripted read call. */
+function isReadCall(value: unknown): value is ReadCall {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {return false;}
+
+	return "path" in value && typeof value.path === "string"
+		&& (!("offset" in value) || typeof value.offset === "number")
+		&& (!("limit" in value) || typeof value.limit === "number");
+}
+
+/** Whether a scripted read is a bare path rather than a read call with an offset. */
+function isBareReadPath(value: string | ReadCall): value is string {
+	return typeof value === "string";
+}
+
+/** Whether a parsed JSON value is one scripted bash call. */
+function isBashCall(value: unknown): value is BashCall {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {return false;}
+
+	return "command" in value && typeof value.command === "string"
+		&& (!("timeout" in value) || typeof value.timeout === "number");
+}
+
+/** Whether a scripted bash call is a bare command rather than a call with a timeout. */
+function isBareBashCommand(value: string | BashCall): value is string {
+	return typeof value === "string";
+}
+
+/** Whether a parsed JSON value is one scripted grep call. */
+function isGrepCall(value: unknown): value is GrepCall {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {return false;}
+
+	return "pattern" in value && typeof value.pattern === "string"
+		&& (!("path" in value) || typeof value.path === "string")
+		&& (!("limit" in value) || typeof value.limit === "number");
+}
 
 /** Whether a parsed JSON value is one scripted step. */
 function isStep(value: unknown): value is Step {
 	if (typeof value !== "object" || value === null) {return false;}
 
 	return ("text" in value && typeof value.text === "string")
-		|| ("bash" in value && typeof value.bash === "string")
-		|| ("read" in value && typeof value.read === "string");
+		|| ("bash" in value && (typeof value.bash === "string" || isBashCall(value.bash)))
+		|| ("read" in value && (typeof value.read === "string" || isReadCall(value.read)))
+		|| ("grep" in value && isGrepCall(value.grep))
+		|| ("follow" in value && typeof value.follow === "string");
 }
 
 /** Whether a parsed JSON value is the array of steps the script file holds. */
@@ -104,9 +154,36 @@ const streamSimple = (requested: Model<Api>, context: TranscriptContext) => {
 
 		const id = `call_${String(stepsServed)}`;
 
-		const toolCall: ToolCall = "read" in step
-			? { type: "toolCall", id, name: "read", arguments: { path: step.read } }
-			: { type: "toolCall", id, name: "bash", arguments: { command: step.bash } };
+		let toolCall: ToolCall;
+
+		if ("follow" in step) {
+			const lastResult = [...context.messages].reverse().find((message) => message.role === "toolResult");
+			const lastText = lastResult ? textOf(lastResult) : "";
+			const offsetMatch = /offset=(\d+)/.exec(lastText);
+
+			if (!offsetMatch) {
+				const answer = reply(requested, { content: [{ type: "text", text: "answered" }], stopReason: "stop" });
+				stream.push({ type: "start", partial: answer });
+				stream.push({ type: "text_start", contentIndex: 0, partial: answer });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: "answered", partial: answer });
+				stream.push({ type: "text_end", contentIndex: 0, content: "answered", partial: answer });
+				stream.push({ type: "done", reason: "stop", message: answer });
+
+				return;
+			}
+
+			toolCall = { type: "toolCall", id, name: "read", arguments: { path: step.follow, offset: Number(offsetMatch[1]) } };
+		} else if ("read" in step) {
+			toolCall = isBareReadPath(step.read)
+				? { type: "toolCall", id, name: "read", arguments: { path: step.read } }
+				: { type: "toolCall", id, name: "read", arguments: step.read };
+		} else if ("grep" in step) {
+			toolCall = { type: "toolCall", id, name: "grep", arguments: step.grep };
+		} else {
+			toolCall = isBareBashCommand(step.bash)
+				? { type: "toolCall", id, name: "bash", arguments: { command: step.bash } }
+				: { type: "toolCall", id, name: "bash", arguments: step.bash };
+		}
 
 		const answer = reply(requested, { content: [toolCall], stopReason: "toolUse" });
 		stream.push({ type: "start", partial: answer });

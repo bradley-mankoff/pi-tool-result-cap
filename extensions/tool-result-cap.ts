@@ -1,47 +1,55 @@
 /**
- * tool-result-cap: a file or a diff an agent opens reaches the agent whole, up to pi's
- * own 50KB limit; any other text tool result over 16KB is stored whole and shown as a
- * preview.
+ * tool-result-cap: one limit on every tool result, of 48,000 bytes.
  *
- * The extension is generic: it knows nothing about the caller or the session it runs in.
- * Before size, it asks one question: did this call open a file or a diff? A call opens
- * one when it is pi's read tool, or a shell command whose output comes only from
- * commands that print a file or a part of one (`cat`, `head`, `tail`, `nl`, `sed -n`)
- * or a diff (`git diff`, `git show`, `gh pr diff`). Changing folder first, printing a
- * label between files, and piping such a command into a line picker (`head`, `tail`,
- * `sed -n`, `nl`) do not change that. A command that also runs anything else counts as
- * other output, and so does every command the reading cannot settle: when a command is
- * unclear it counts as other output, because the cost of that mistake is only a cut at
- * 16KB. An opened file or diff passes unchanged, and pi's own 50KB limit is the only
- * one on it. Any other result of 16KB or less reaches the agent unchanged. A larger
- * text result is written in full to a file in the operating system's scratch area
- * (`os.tmpdir()`), one folder per session, and the agent receives a preview inside
- * 16KB instead: its first lines, its last lines (so a failed result keeps the error
- * text at its ending visible), its total byte size, its line count, the stored file's
- * path, short teaching text naming how to retrieve matched lines, counts and first or
- * last lines from that file, a line naming the 16KB cap and saying opening the stored
- * file brings it whole up to 50KB, and the pointer that a synthesis over the whole
- * result belongs to a Scout, a sub-agent given a stated question and report shape.
+ * A text result of 48,000 bytes or less reaches the agent whole, from every tool and
+ * however the call was joined: the package never guesses whether a command opened a
+ * file or a diff. A longer result is stored whole in a file in the operating system's
+ * scratch area (`os.tmpdir()`), one folder per session, and the agent receives a notice
+ * of at most 16,384 bytes instead: its first lines, its last lines (so a failed result
+ * keeps the error text at its ending visible), and between them a list of at most
+ * 4,096 bytes naming what the hidden part holds — headings, the file names of a diff
+ * and labels printed between commands — with line numbers. Text holding no such line
+ * says how many lines are hidden. The notice names its file as holding everything only
+ * when it does.
+ *
+ * Where pi itself cut a result before this package saw it (a bash command's output over
+ * pi's own limit, say), the whole text is recovered from the full output pi saved — in
+ * the result's details, or, when the command timed out or was aborted and pi threw
+ * instead of returning details, from the path pi's own message names — and stored or
+ * shown from there, with the command's exit status kept in the notice. Where the whole
+ * could not be recovered, the part this package saw is stored and the notice says what
+ * is missing. Where nothing could be stored, the result passes on as it came: nothing
+ * is ever blocked. A shown line cut in the middle is marked with an ellipsis, and the
+ * hidden range and the line to read on from start at that cut line.
+ *
+ * A file opened with pi's read tool gets the same notice, but naming the file itself,
+ * which holds the whole file. Reading on from a line (an explicit offset) gives a whole
+ * page of the file up to the limit, with the line to go on from, so the pages put
+ * together equal the file.
  *
  * Scratch space is outside the working tree and outside the session transcript, so no
  * changed-files check can read a stored result as work, and keeping the files for the
  * life of the session costs nothing to remove: the operating system clears its own
- * scratch area. Non-text content (an image, say) is passed through
- * untouched beside the preview. Replacing the text also drops any structured content
- * the result carried, because pi drops it for a handler that replaces content without
- * returning it again, and the stored text it described no longer matches the preview.
- * A result that cannot be stored is left unchanged rather than replaced by a preview
- * naming a file that does not hold it.
+ * scratch area. Non-text content (an image, say) is passed through untouched beside the
+ * notice. Replacing the text also drops any structured content the result carried,
+ * because pi drops it for a handler that replaces content without returning it again,
+ * and the stored text it described no longer matches the notice.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-/** The cap in bytes for other output: a text result this size or less passes unchanged.
- * A file or a diff an agent opens is asked about before this cap and passes whole to
- * pi's own 50KB limit instead. */
-const CAP = 16_384;
+/** The one limit on every tool result, in bytes: a result this size or less reaches
+ * the agent whole. */
+const LIMIT = 48_000;
+
+/** The most bytes a notice for an over-limit result may take the agent. */
+const NOTICE_MAX = 16_384;
+
+/** The most bytes the list of hidden landmarks inside a notice may take. */
+const LIST_MAX = 4096;
 
 /** The byte size of a piece of text as it would be stored or sent, in UTF-8. */
 function byteLength(text: string): number {
@@ -64,6 +72,18 @@ function lineCount(text: string): number {
 	return text.endsWith("\n") ? lines : lines + 1;
 }
 
+/** The lines of a text for showing and counting: split at newlines, with the empty
+ * piece after a final newline dropped, so the last line is the last line of text. */
+function displayLines(text: string): Array<string> {
+	if (text === "") {return [];}
+
+	const lines = text.split("\n");
+
+	if (text.endsWith("\n")) {lines.pop();}
+
+	return lines;
+}
+
 /** A name safe to use as one path part: anything but a letter, a digit or ._- becomes -. */
 function safeName(value: string): string {
 	const cleaned = value.replaceAll(/[^A-Za-z0-9._-]/g, "-");
@@ -72,7 +92,7 @@ function safeName(value: string): string {
 }
 
 /** One edge of a text within a byte budget, cut at a character boundary so the
- * preview never carries half a character: the beginning when `fromStart`, else the ending. */
+ * notice never carries half a character: the beginning when `fromStart`, else the ending. */
 function bytesWithin(text: string, maxBytes: number, fromStart: boolean): string {
 	if (maxBytes <= 0) {return "";}
 
@@ -93,20 +113,25 @@ function bytesWithin(text: string, maxBytes: number, fromStart: boolean): string
 	return "";
 }
 
-/** Whole lines from one edge of a text within a byte budget, first lines when
- * `fromStart` and last lines otherwise. A line too long for the budget that is
- * left is clipped to that remainder from the same edge (its beginning at the
- * head, its ending at the tail) instead of ending the pick there, so a short
- * or empty line at the edge never satisfies the pick while the rest of the
- * budget goes to waste: a trailing empty line or an exit-status line past a
- * very long last line, and a short first line before a very long one, all keep
- * the long line's nearer edge visible. */
-function linesWithin(text: string, maxBytes: number, fromStart: boolean): string {
-	if (maxBytes <= 0) {return "";}
+/** What one edge of a text was picked within a byte budget: the picked text, and how
+ * many of the text's lines it took, and whether its last line was cut in the middle
+ * (marked with an ellipsis at the cut). */
+type Pick = { text: string; taken: number; clipped: boolean };
 
-	const lines = text.split("\n");
+/** Whole lines from one edge of a text within a byte budget, first lines when
+ * `fromStart` and last lines otherwise, with how many of the text's lines were taken.
+ * A line too long for the budget that is left is clipped to that remainder from the same
+ * edge (its beginning at the head, its ending at the tail) instead of ending the pick
+ * there, so a short or empty line at the edge never satisfies the pick while the rest
+ * of the budget goes to waste, and the clipped line counts as taken. */
+function pickLines(text: string, maxBytes: number, fromStart: boolean): Pick {
+	if (maxBytes <= 0) {return { text: "", taken: 0, clipped: false };}
+
+	const lines = displayLines(text);
 	const picked: Array<string> = [];
 	let used = 0;
+	let taken = 0;
+	let clipped = false;
 
 	for (let offset = 0; offset < lines.length; offset++) {
 		const line = lines[fromStart ? offset : lines.length - 1 - offset] ?? "";
@@ -114,17 +139,21 @@ function linesWithin(text: string, maxBytes: number, fromStart: boolean): string
 		const cost = byteLength(line) + separator;
 
 		if (used + cost > maxBytes) {
-			const remainder = maxBytes - used - separator;
+			// Reserve the mark's bytes so the pick with its mark stays in budget.
+			const remainder = maxBytes - used - separator - byteLength("…");
 
 			if (remainder > 0) {
-				const clipped = bytesWithin(line, remainder, fromStart);
+				const cutLine = bytesWithin(line, remainder, fromStart);
 
-				if (clipped !== "") {
+				if (cutLine !== "") {
 					if (fromStart) {
-						picked.push(clipped);
+						picked.push(`${cutLine}…`);
 					} else {
-						picked.unshift(clipped);
+						picked.unshift(`…${cutLine}`);
 					}
+
+					taken += 1;
+					clipped = true;
 				}
 			}
 
@@ -138,23 +167,10 @@ function linesWithin(text: string, maxBytes: number, fromStart: boolean): string
 		}
 
 		used += cost;
+		taken += 1;
 	}
 
-	return picked.join("\n");
-}
-
-/** The first lines of a text within a byte budget, whole lines where they fit; a
- * line too long for the budget left, the first line included, is clipped to its
- * beginning instead of ending the pick there. */
-function beginningOf(text: string, maxBytes: number): string {
-	return linesWithin(text, maxBytes, true);
-}
-
-/** The last lines of a text within a byte budget, whole lines where they fit; a
- * line too long for the budget left, the last line included, is clipped to its
- * ending instead of ending the pick there. */
-function endingOf(text: string, maxBytes: number): string {
-	return linesWithin(text, maxBytes, false);
+	return { text: picked.join("\n"), taken, clipped };
 }
 
 /** A guard that checks a value is an object with readable fields before the handler reads
@@ -168,100 +184,567 @@ function isString(value: unknown): value is string {
 	return typeof value === "string";
 }
 
-/** What the file-or-diff question is asked about, read at the handler from pi's tool
- * result event: the tool's name, and its command text when the tool is bash and its
- * input carried one as a string. */
-type ToolCall = { toolName: string; command: string | undefined };
-
-/** The commands that print a file or a part of one by name. `sed` belongs only with
- * `-n`, which is checked where it is used, because without `-n` sed transforms what it
- * prints rather than printing a part of a file. */
-const FILE_COMMANDS: ReadonlySet<string> = new Set(["cat", "head", "tail", "nl"]);
-
-/** The commands that only pick lines from what they are piped or read: every command that
- * prints a file except `cat`, which passes its input on whole. */
-const LINE_PICKERS: ReadonlySet<string> = new Set([...FILE_COMMANDS].filter((name) => name !== "cat"));
-
-/** Whether a sed command prints a part of a file: `-n` among its short options, or its
- * long form `--quiet`. */
-function sedPrints(words: Array<string>): boolean {
-	return words.slice(1).some((word) => word === "--quiet" || /^-[A-Za-z]*n[A-Za-z]*$/.test(word));
+/** A guard that checks a parsed field before the handler reads it as a finite number. */
+function isNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
 }
 
-/** Whether this call opens a file or a diff, the one question asked before size.
- *
- * Pi's read tool opens a file. A bash command's text is read by a short pattern match,
- * never a shell parser: drop `2>/dev/null` and `2>&1`, and if what is left holds a
- * backtick, `$(`, `<` or `>` it is other output. Split the rest at every newline, `;`,
- * `&` and `|`, inside quotes too. Every piece must start with a command that prints a
- * file or a diff (`cat`, `head`, `tail`, `nl`, `sed -n`, `git diff`, `git show`,
- * `gh pr diff`), or be `cd`, `echo` or `printf` changing folder or printing a label; a
- * piece after a single `|` must be a line picker (`head`, `tail`, `sed -n`, `nl`); and
- * at least one piece must open a file or a diff. Anything else is other output.
- * Splitting inside quotes sometimes cuts a file at 16KB that could have come whole,
- * and that is accepted: when a command is unclear it counts as other output, because
- * the cost of that mistake is only a cut at 16KB. */
-function opensFileOrDiff(call: ToolCall): boolean {
-	if (call.toolName === "read") {return true;}
+/** What pi itself did to a result before this package saw it, read at the handler from
+ * the result's details: the file holding the full output when pi saved one, why it
+ * could not when it could not, and the truncation totals when pi truncated. */
+type PiCut = {
+	fullOutputPath?: string;
+	fullOutputError?: string;
+	truncated: boolean;
+	totalLines?: number;
+	totalBytes?: number;
+	outputLines?: number;
+};
 
-	if (call.toolName !== "bash" || call.command === undefined) {return false;}
+/** What a notice says is missing when the whole result could not be stored. */
+function missingNoteOf(cut: PiCut): string {
+	if (cut.fullOutputError !== undefined) {
+		return `Pi could not save the full output (${cut.fullOutputError}), so the part pi cut away is missing from the stored file.`;
+	}
 
-	const cleaned = call.command.replaceAll("2>/dev/null", "").replaceAll("2>&1", "");
+	if (cut.outputLines !== undefined && cut.totalLines !== undefined) {
+		return `Pi cut this result before the package saw it: only ${cut.outputLines} of its ${cut.totalLines} lines are in the stored file, and the rest is missing.`;
+	}
 
-	if (cleaned.includes("`") || cleaned.includes("$(") || cleaned.includes("<") || cleaned.includes(">")) {return false;}
+	return "Pi cut this result before the package saw it, and the part pi cut is missing from the stored file.";
+}
 
-	let sawFile = false;
-	let afterPipe = false;
+/** What pi's own showing of a result ends with, for the cases where pi returned no
+ * details: a command that timed out or was aborted makes pi throw, so the result
+ * carries the text pi built — its showing notice naming the saved full output (or why
+ * it could not be saved) and its status line — and none of its details. */
+type PiSuffix = {
+	fullOutputPath?: string;
+	fullOutputError?: string;
+	totalLines?: number;
+	statusLine: string;
+};
 
-	// The capture group keeps each separator, at every odd index, between the pieces.
-	for (const [index, piece] of cleaned.split(/(\|\||&&|\n|;|[&|])/).entries()) {
-		if (index % 2 === 1) {
-			afterPipe = piece === "|";
+/** Reads pi's own showing notice and status line off the end of a result's text. The
+ * showing notice is trusted only from a bash result that is an error ending in pi's
+ * timeout or abort status line, and only as the last bracketed message standing
+ * directly before that line, on a line of its own, with numbers that match the
+ * showing before it, naming a saved-output file pi itself mints in the temp
+ * folder: where pi cut a result it showed the last of its own 50KB and
+ * 2,000 lines, and its notice says lines start-end of the whole, ending at the
+ * whole, or the end of one line filling that showing. An ordinary result that
+ * merely quotes such a message (an agent reading logs, session files or this
+ * package's own code), even one that then times out, is not pi's notice and must
+ * not be read as one: pi adds no notice of its own to a result it did not cut, so
+ * a quoted notice there must also match that showing and name a file pi mints,
+ * or it is not read as one. */
+function piSuffixOf(text: string, toolName: string, isError: boolean): PiSuffix {
+	const suffix: PiSuffix = { statusLine: "" };
+	const status = /(Command exited with code \d+|Command timed out after [^\n]+|Command aborted|Command terminated without an exit code)\s*$/.exec(text);
+
+	if (status) {suffix.statusLine = (status[1] ?? "").trim();}
+
+	const statusText = status?.[1] ?? "";
+
+	if (toolName !== "bash" || !isError || !(statusText.startsWith("Command timed out") || statusText === "Command aborted")) {
+		return suffix;
+	}
+
+	const beforeStatus = text.slice(0, status?.index ?? text.length).trimEnd();
+	const showing = /\[Showing (?:lines (\d+)-(\d+) of (\d+)|last [^\]]*? of line (\d+))(?: [^\]]*)?\. (?:Full output: ([^\]]+)|Could not save the full output: ([^\]]+))\]$/.exec(beforeStatus);
+
+	if (!showing) {return suffix;}
+
+	// Pi joins the showing to the text it shows with a blank line and puts this notice
+	// on a line of its own: a bracket quoted inside a line of the command's own output
+	// is never pi's notice.
+	if (showing.index > 0 && beforeStatus[showing.index - 1] !== "\n") {return suffix;}
+
+	const shownBeforeNotice = beforeStatus.slice(0, showing.index);
+	const shown = shownBeforeNotice.endsWith("\n\n") ? shownBeforeNotice.slice(0, -2) : shownBeforeNotice;
+	const shownBytes = byteLength(shown);
+
+	if (showing[1] !== undefined) {
+		const start = Number(showing[1]);
+		const end = Number(showing[2]);
+		const total = Number(showing[3]);
+
+		// The showing before the notice holds exactly the lines it names, allowing one
+		// for the showing's final newline, which counting cannot tell from a blank
+		// last line shown.
+		const shownPieces = shown === "" ? 0 : shown.split("\n").length;
+		const namedLines = end - start + 1;
+
+		if (end !== total || start < 2 || (namedLines !== shownPieces && namedLines !== shownPieces - 1) || shownBytes > 51_200) {return suffix;}
+	} else if (showing[4] !== undefined) {
+		// The end of one long line fills pi's own 50KB showing, with any blank lines
+		// after that line: a short quoted notice fills nothing.
+		if (shownBytes < 50_000 || shownBytes > 51_200) {return suffix;}
+	} else {
+		return suffix;
+	}
+
+	// A path read out of result text is the command's own words until it is shaped
+	// like the saved-output file pi mints: a `pi-bash-` file with sixteen hex digits
+	// directly in the temp folder. A quoted notice naming any other file names a
+	// file pi never wrote for this result.
+	if (showing[5] !== undefined) {
+		const namedPath = showing[5].trim();
+
+		if (resolve(dirname(namedPath)) !== resolve(tmpdir()) || !/^pi-bash-[0-9a-f]{16}\.log$/.test(basename(namedPath))) {return suffix;}
+
+		suffix.fullOutputPath = namedPath;
+	}
+
+	if (showing[3] !== undefined) {suffix.totalLines = Number(showing[3]);}
+
+	if (showing[6] !== undefined) {suffix.fullOutputError = showing[6].trim();}
+
+	return suffix;
+}
+
+/** One landmark in the hidden part of a result: the text to list, what kind of
+ * landmark it is, and for a diff file name, the name itself so the same file listed
+ * twice in a few lines lists once. */
+type Landmark = { text: string; diffName?: string; kind: "diff" | "label" | "heading" };
+
+/** Shortens a landmark's text for the list, so one long heading cannot take the list's
+ * whole budget. */
+function shortLine(text: string): string {
+	return text.length > 120 ? `${text.slice(0, 117)}...` : text;
+}
+
+/** The landmark a line holds, if it holds one: a Markdown heading, a diff's file name
+ * (from its `diff --git` line, or its `+++ b/` / `--- a/` lines in a plain diff), or a
+ * label printed between commands (a line starting with a run of `=`, `-`, `*`, `~` or
+ * `_`, or a short line in capitals alone). Anything else holds no landmark. */
+function landmarkOf(line: string): Landmark | undefined {
+	const trimmed = line.trim();
+
+	// A heading stands at the start of its line: an indented `#` is a comment in the
+	// code around it, not a heading of the text.
+	const heading = /^#{1,6}\s+/.exec(line);
+
+	if (heading) {return { text: shortLine(trimmed), kind: "heading" };}
+
+	const gitDiff = /^diff --git a\/.+ b\/(.+)$/.exec(trimmed);
+
+	if (gitDiff) {return { text: shortLine(gitDiff[1] ?? ""), diffName: gitDiff[1] ?? "", kind: "diff" };}
+
+	const plusFile = /^\+\+\+ b\/(.+)$/.exec(trimmed);
+
+	if (plusFile) {return { text: shortLine(plusFile[1] ?? ""), diffName: plusFile[1] ?? "", kind: "diff" };}
+
+	const minusFile = /^--- a\/(.+)$/.exec(trimmed);
+
+	if (minusFile) {return { text: shortLine(minusFile[1] ?? ""), diffName: minusFile[1] ?? "", kind: "diff" };}
+
+	// A label printed between commands: a run of border characters at the start of the
+	// line, as agents print them (`== one`, `--- two`, a bare `===`), with or without a
+	// closing run after the words.
+	if (trimmed === "--- /dev/null" || trimmed === "+++ /dev/null") {return undefined;}
+
+	if (/^[=\-*~_]{2,}(?:\s+.*)?\s*$/.test(line) || /^[=\-*~_]{2,}.*[=\-*~_]{2,}$/.test(line)) {
+		return { text: shortLine(trimmed), kind: "label" };
+	}
+
+	if (line.length >= 3 && line.length <= 80 && /^[A-Z0-9][A-Z0-9 _-]*$/.test(line) && /[A-Z]/.test(line)) {
+		return { text: shortLine(trimmed), kind: "label" };
+	}
+
+	return undefined;
+}
+
+/** An evenly spaced sample of `count` entries from `items`, its first and last
+ * included, so a list that cannot hold every landmark of a tier still names landmarks
+ * from the tier's whole span rather than only from its beginning. */
+function spreadSample<T>(items: Array<T>, count: number): Array<T> {
+	if (count >= items.length) {return [...items];}
+
+	if (count <= 1) {
+		const first = items[0];
+
+		return first !== undefined ? [first] : [];
+	}
+
+	const sampled: Array<T> = [];
+
+	for (let index = 0; index < count; index++) {
+		const item = items[Math.round((index * (items.length - 1)) / (count - 1))];
+
+		if (item !== undefined) {sampled.push(item);}
+	}
+
+	return sampled;
+}
+
+/** The list entries for the hidden lines `lines`, whose first line is line
+ * `firstLineNumber` of the whole text, within a byte budget. A diff's file names come
+ * first, then the labels printed between commands, then headings, each tier in line
+ * order, so neither a diff's names nor the labels an agent printed to mark the parts
+ * of its output are crowded out by the `#` comment lines of the scripts it printed,
+ * which in a joined output otherwise fill the list from the top. A run of neighbouring
+ * `#` lines lists once, its first line: in a script that run is a comment block, and
+ * headings in a text stand apart. A tier that does not fit whole is sampled evenly
+ * over its span, so the list still reaches the hidden part's later lines. A diff file
+ * name repeated within eight lines (a diff header names it on its `diff --git`, `---`
+ * and `+++` lines) is listed once. A closing count is added when the budget left
+ * landmarks unlisted. */
+function landmarkEntries(lines: Array<string>, firstLineNumber: number, budget: number): Array<string> {
+	type Found = { entry: string; kind: Landmark["kind"] };
+
+	const found: Array<Found> = [];
+	let lastDiffName: string | undefined;
+	let lastDiffLine = 0;
+	let previousWasHashLine = false;
+
+	for (const [offset, line] of lines.entries()) {
+		const landmark = landmarkOf(line);
+		const isHashLine = line.startsWith("#");
+
+		if (!landmark || (landmark.kind === "heading" && previousWasHashLine)) {
+			previousWasHashLine = isHashLine;
 			continue;
 		}
 
-		const words = piece.trim().split(/\s+/).filter(Boolean);
+		previousWasHashLine = isHashLine;
 
-		if (words.length === 0) {continue;}
+		const lineNumber = firstLineNumber + offset;
 
-		const name = (words[0] ?? "").split("/").pop() ?? "";
-		const sedPrint = name === "sed" && sedPrints(words);
+		if (landmark.diffName !== undefined && landmark.diffName === lastDiffName && lineNumber - lastDiffLine <= 8) {continue;}
 
-		const opens = FILE_COMMANDS.has(name) || sedPrint
-			|| (name === "git" && (words[1] === "diff" || words[1] === "show"))
-			|| (name === "gh" && words[1] === "pr" && words[2] === "diff");
+		if (landmark.diffName !== undefined) {
+			lastDiffName = landmark.diffName;
+			lastDiffLine = lineNumber;
+		}
 
-		const neutral = name === "cd" || name === "echo" || name === "printf";
-
-		if (!opens && !neutral) {return false;}
-
-		if (afterPipe && !(LINE_PICKERS.has(name) || sedPrint)) {return false;}
-
-		if (!afterPipe && opens) {sawFile = true;}
-
-		afterPipe = false;
+		found.push({ entry: `line ${lineNumber}: ${landmark.text}`, kind: landmark.kind });
 	}
 
-	return sawFile;
+	const costOf = (items: Array<Found>): number => items.reduce((sum, item) => sum + byteLength(item.entry), 0) + Math.max(0, items.length - 1);
+
+	const totalCost = costOf(found);
+	const allowance = totalCost > budget ? budget - byteLength(`... and ${found.length} more landmarks`) - 1 : budget;
+
+	const entries: Array<string> = [];
+	let used = 0;
+
+	for (const kind of ["diff", "label", "heading"] as const) {
+		const tier = found.filter((item) => item.kind === kind);
+		const remaining = allowance - used - (entries.length > 0 && tier.length > 0 ? 1 : 0);
+
+		if (remaining <= 0) {continue;}
+
+		let picked = tier;
+
+		if (costOf(tier) > remaining) {
+			const average = tier.reduce((sum, item) => sum + byteLength(item.entry) + 1, 0) / tier.length;
+			let count = Math.min(tier.length - 1, Math.max(1, Math.floor(remaining / average)));
+
+			while (count > 1 && costOf(spreadSample(tier, count)) > remaining) {count -= 1;}
+
+			picked = costOf(spreadSample(tier, count)) <= remaining ? spreadSample(tier, count) : [];
+		}
+
+		for (const item of picked) {
+			used += byteLength(item.entry) + (entries.length > 0 ? 1 : 0);
+			entries.push(item.entry);
+		}
+	}
+
+	const omitted = found.length - entries.length;
+
+	if (omitted > 0) {
+		const note = `... and ${omitted} more ${omitted === 1 ? "landmark" : "landmarks"}`;
+
+		if (used + byteLength(note) + (entries.length > 0 ? 1 : 0) <= budget) {
+			entries.push(note);
+		}
+	}
+
+	return entries;
 }
 
-/** The preview an agent receives in place of an over-cap result, assembled from the
- * pieces it holds so its byte size is the fixed frame plus the head and tail budgets,
- * which together fill what is left of the cap after the frame. */
-function previewOf(text: string, storedPath: string): string {
-	const lines = lineCount(text);
-	const header = `Tool result over the 16KB cap (${byteLength(text)} bytes, ${lines} ${lines === 1 ? "line" : "lines"}), stored in full at ${storedPath}. Showing its first lines and its last lines. Opening the stored file brings it whole, up to 50KB:`;
-	const teaching = `Retrieve more from the stored file with ordinary commands: matched lines with grep -n 'pattern' '${storedPath}', counts with wc -l and grep -c, first lines with head -n 50, and last lines with tail -n 50. For a synthesis over the whole result, delegate to a Scout given a stated question and report shape.`;
+/** What a notice is built from: the text it shows the beginning and ending of (the whole
+ * result, or the part that could be stored), the whole result's byte and line totals
+ * when pi reported them, the file the notice names, whether that file holds the whole
+ * result, the note saying what is missing when it does not, and whether the named file
+ * is the file a read opened rather than a stored copy, and the command's exit status
+ * line when the shown text does not already end with it. */
+type NoticeInput = {
+	shownText: string;
+	totalBytes: number;
+	totalLines: number;
+	storedPath: string;
+	complete: boolean;
+	missingNote: string;
+	fileItself: boolean;
+	statusLine: string;
+};
 
-	const assemble = (head: string, tail: string): string =>
-		[header, "--- first lines ---", head, "--- last lines ---", tail, teaching].join("\n");
+/** The notice an agent receives in place of an over-limit result, and the line of the
+ * shown text reading on from it begins at. Assembled so its byte size stays inside
+ * NOTICE_MAX: the frame (header, markers and teaching text) is measured first with its
+ * numbers at their longest, the hidden list takes at most LIST_MAX of what is left,
+ * and the first and last lines share the rest. Returns undefined when even the frame
+ * cannot fit, so the handler passes the result on as it came. */
+function noticeOf(input: NoticeInput): { text: string; firstHiddenLine: number } | undefined {
+	const shownLines = displayLines(input.shownText);
 
-	const frame = byteLength(assemble("", ""));
-	const budget = Math.max(0, CAP - frame);
-	const head = beginningOf(text, Math.floor(budget / 2));
-	const tail = endingOf(text, budget - Math.floor(budget / 2));
+	const assemble = (head: string, hiddenSection: string, tail: string, firstHidden: number, hiddenStart: number, hiddenEnd: number): string => {
+		const header = input.complete
+			? input.fileItself
+				? `File over the 48,000-byte limit (${input.totalBytes} bytes, ${input.totalLines} lines): ${input.storedPath} holds the whole file. Showing its first lines and its last lines. Read on from line ${firstHidden} with offset=${firstHidden} for whole pages of it.`
+				: `Tool result over the 48,000-byte limit (${input.totalBytes} bytes, ${input.totalLines} lines), stored in ${input.storedPath}, which holds the whole result. Showing its first lines and its last lines.`
+			: `Tool result over the 48,000-byte limit (${input.totalBytes} bytes, ${input.totalLines} lines), but only part of it could be stored, in ${input.storedPath}. ${input.missingNote} The stored file does not hold the whole result. Showing its first lines and its last lines.`;
 
-	return assemble(head, tail);
+		const footer = `Retrieve more from ${input.fileItself ? input.storedPath : "the stored file"} with ordinary commands: matched lines with grep -n 'pattern' '${input.storedPath}', counts with wc -l and grep -c, first lines with head -n 50, and last lines with tail -n 50. Read a hidden range with sed -n '${hiddenStart},${hiddenEnd}p' '${input.storedPath}'.`;
+
+		const parts = [header, "--- first lines ---", head, "--- lines hidden between the first lines and the last lines ---", hiddenSection, "--- last lines ---", tail];
+
+		if (input.statusLine !== "") {parts.push(input.statusLine);}
+
+		parts.push(footer);
+
+		return parts.join("\n");
+	};
+
+	const framePlaceholder = `${input.totalLines} lines are hidden here (lines 1-${input.totalLines} of ${input.totalLines}).`;
+	const frame = assemble("", framePlaceholder, "", input.totalLines, 1, input.totalLines);
+	const frameBytes = byteLength(frame);
+
+	if (frameBytes > NOTICE_MAX) {return undefined;}
+
+	const listReserve = Math.min(LIST_MAX, NOTICE_MAX - frameBytes);
+	const budget = NOTICE_MAX - frameBytes - listReserve;
+	const head = pickLines(input.shownText, Math.floor(budget / 2), true);
+	const tail = pickLines(input.shownText, budget - Math.floor(budget / 2), false);
+	// A line cut in the middle at either edge is part of the hidden part: the range
+	// starts and ends at the cut lines, so fetching the range brings them whole.
+	const hiddenStartIndex = Math.max(0, head.taken - (head.clipped ? 1 : 0));
+	const hiddenEndIndex = Math.max(hiddenStartIndex, shownLines.length - tail.taken + (tail.clipped ? 1 : 0));
+	const hiddenLines = shownLines.slice(hiddenStartIndex, hiddenEndIndex);
+
+	const statement = hiddenLines.length > 1
+		? `${hiddenLines.length} lines are hidden here (lines ${hiddenStartIndex + 1}-${hiddenEndIndex} of ${shownLines.length}).`
+		: hiddenLines.length === 1
+			? `1 line is hidden here (line ${hiddenStartIndex + 1} of ${shownLines.length}).`
+			: "No whole line is hidden here; the middle of a shown long line is hidden here.";
+
+	const entriesBudget = Math.max(0, listReserve - byteLength(statement) - 1);
+	const entries = landmarkEntries(hiddenLines, hiddenStartIndex + 1, entriesBudget);
+	const hiddenSection = entries.length > 0 ? `${statement}\n${entries.join("\n")}` : statement;
+	const firstHiddenLine = Math.min(Math.max(hiddenStartIndex + 1, 1), Math.max(shownLines.length, 1));
+	const text = assemble(head.text, hiddenSection, tail.text, firstHiddenLine, hiddenStartIndex + 1, Math.max(hiddenStartIndex + 1, hiddenEndIndex));
+
+	if (byteLength(text) > NOTICE_MAX) {return undefined;}
+
+	return { text, firstHiddenLine };
+}
+
+/** The byte offset each line of a text begins at, for cutting whole pages out of a file
+ * exactly: line one's start, then the offset after every newline. */
+function lineStarts(text: string): Array<number> {
+	const starts = [0];
+
+	for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) {
+		starts.push(at + 1);
+	}
+
+	return starts;
+}
+
+/** How a read of a file with pi's read tool is answered: pass pi's result on (`pass`),
+ * fall back to the ordinary over-limit path (`fallback`), or replace it with `text`. */
+type ReadOutcome = { kind: "pass" } | { kind: "fallback" } | { kind: "text"; text: string };
+
+/** The path spellings pi's read tool tries for one given path, in its order: as
+ * written, then the macOS screenshot space, decomposed-accent and curly-apostrophe
+ * forms, then the same again with Unicode spaces as plain ones. */
+function spellingsOf(value: string): Array<string> {
+	return [
+		value,
+		value.replaceAll(/ (AM|PM)\./gi, "\u202F$1."),
+		value.normalize("NFD"),
+		value.replaceAll("'", "\u2019"),
+		value.normalize("NFD").replaceAll("'", "\u2019"),
+	];
+}
+
+/** A path with every Unicode space in it as a plain space, as a model that typed one
+ * where the name holds the other would write it. */
+function withPlainSpaces(value: string): string {
+	return value.replaceAll(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+}
+
+function pathSpellings(pathValue: string): Array<string> {
+	return [...spellingsOf(pathValue), ...spellingsOf(withPlainSpaces(pathValue))];
+}
+
+/** Resolves one spelling as pi resolves a read path: a leading `@` stripped, `~`
+ * expanded to the home folder, a `file://` URL decoded, then made absolute against
+ * the working directory. */
+function resolveReadSpelling(spelling: string, cwd: string): string {
+	let value = spelling.startsWith("@") ? spelling.slice(1) : spelling;
+
+	if (value === "~") {
+		value = homedir();
+	} else if (value.startsWith("~/")) {
+		value = join(homedir(), value.slice(2));
+	}
+
+	if (value.startsWith("file://")) {
+		try {
+			value = fileURLToPath(value);
+		} catch {
+			// Not a file URL after all: resolve it as written below.
+		}
+	}
+
+	return resolve(cwd, value);
+}
+
+/** The read tool's input, as the handler reads it: a path and optionally the line to
+ * start reading from and how many lines to read. */
+type ReadInput = { path?: unknown; offset?: unknown; limit?: unknown };
+
+/** Answers a read tool result over the limit from the file itself. An explicit offset
+ * reads on from a line: that page comes whole, whole lines up to the limit, with the
+ * line to go on from when more of the file follows, so the pages put together equal
+ * the file. A first read of a file over the limit gets the notice, naming the file
+ * itself. A file of the limit or less that pi cut by lines comes whole. Anything the
+ * file on disk cannot answer falls back. */
+function readOutcome(input: ReadInput, cwd: string, original: string): ReadOutcome {
+	const pathValue: unknown = input.path;
+
+	if (!isString(pathValue)) {return { kind: "fallback" };}
+
+	const offset: unknown = input.offset;
+	const limit: unknown = input.limit;
+
+	if (offset !== undefined && !isNumber(offset)) {return { kind: "fallback" };}
+
+	if (limit !== undefined && !isNumber(limit)) {return { kind: "fallback" };}
+
+	let resolved = "";
+	let fileText: string | undefined;
+
+	for (const spelling of pathSpellings(pathValue)) {
+		const candidate = resolveReadSpelling(spelling, cwd);
+
+		if (candidate === resolved) {continue;}
+
+		resolved = candidate;
+
+		try {
+			fileText = readFileSync(candidate, "utf8");
+			break;
+		} catch {
+			// This spelling names nothing readable: pi tries the next spelling too.
+		}
+	}
+
+	if (fileText === undefined) {return { kind: "fallback" };}
+
+	const totalLines = lineCount(fileText);
+
+	if (offset !== undefined || limit !== undefined) {
+		if (offset !== undefined && !Number.isInteger(offset)) {return { kind: "fallback" };}
+
+		if (limit !== undefined && (!Number.isInteger(limit) || limit < 0)) {return { kind: "fallback" };}
+
+		// Pi reads an offset of 0 or below as the start of the file, so it and no offset begin alike.
+		const startLine = offset !== undefined && offset > 0 ? offset : 1;
+
+		if (startLine > totalLines) {return { kind: "fallback" };}
+
+		const starts = lineStarts(fileText);
+		const startIndex = startLine - 1;
+		const endIndex = limit === undefined ? totalLines : Math.min(totalLines, startIndex + limit);
+
+		if (endIndex <= startIndex) {return { kind: "fallback" };}
+
+		const selectedBytes = byteLength(fileText.slice(starts[startIndex] ?? 0, starts[endIndex] ?? fileText.length));
+
+		// Pi shows a selection whole when it holds at most 2,000 lines and at most
+		// pi's own larger byte limit, so a selection within this package's limit and
+		// that line count is already whole as pi showed it, its own note included.
+		if (selectedBytes <= LIMIT && endIndex - startIndex <= 2000) {return { kind: "pass" };}
+
+		// The first line of the page alone is over the limit, so no whole page can begin
+		// there: show its beginning, say the rest of the line is missing from this page
+		// and how to fetch it from the file, and name the next line to go on from.
+		const clippedLineOutcome = (): ReadOutcome => {
+			const lineStart = starts[startIndex] ?? 0;
+			const lineEnd = starts[startIndex + 1] ?? fileText.length;
+			const nextLine = startLine + 1;
+			const fetch = `Fetch the rest of it from ${resolved} with sed -n '${startLine}p' '${resolved}' and head or tail for the part you need.`;
+
+			const footer = nextLine <= totalLines
+				? `\n\n[Line ${startLine} alone is over the 48,000-byte limit, so only its beginning is shown here and the rest of the line is missing from this page. ${fetch} Use offset=${nextLine} to continue.]`
+				: `\n\n[Line ${startLine} alone is over the 48,000-byte limit, so only its beginning is shown here and the rest of the line is missing from this page. ${fetch}]`;
+
+			const budget = LIMIT - byteLength(footer) - byteLength("…");
+
+			if (budget <= 0) {return { kind: "fallback" };}
+
+			return { kind: "text", text: `${bytesWithin(fileText.slice(lineStart, lineEnd), budget, true)}…${footer}` };
+		};
+
+		let taken = 0;
+		let pageBytes = 0;
+
+		while (startIndex + taken < endIndex) {
+			const lineBytes = byteLength(fileText.slice(starts[startIndex + taken] ?? 0, starts[startIndex + taken + 1] ?? fileText.length));
+
+			if (pageBytes + lineBytes > LIMIT) {break;}
+
+			pageBytes += lineBytes;
+			taken += 1;
+		}
+
+		if (taken === 0) {return clippedLineOutcome();}
+
+		const footerFor = (takenCount: number): string => {
+			const nextLine = startIndex + takenCount + 1;
+
+			return nextLine <= totalLines
+				? `\n\n[Showing lines ${startLine}-${nextLine - 1} of ${totalLines}. Use offset=${nextLine} to continue.]`
+				: "";
+		};
+
+		let footer = footerFor(taken);
+
+		while (taken > 0 && pageBytes + byteLength(footer) > LIMIT) {
+			taken -= 1;
+			pageBytes -= byteLength(fileText.slice(starts[startIndex + taken] ?? 0, starts[startIndex + taken + 1] ?? fileText.length));
+			footer = footerFor(taken);
+		}
+
+		if (taken === 0) {return clippedLineOutcome();}
+
+		const body = fileText.slice(starts[startIndex] ?? 0, starts[startIndex + taken] ?? fileText.length);
+
+		return { kind: "text", text: body + footer };
+	}
+
+
+	if (byteLength(fileText) <= LIMIT) {
+		return original === fileText ? { kind: "pass" } : { kind: "text", text: fileText };
+	}
+
+	const notice = noticeOf({
+		shownText: fileText,
+		totalBytes: byteLength(fileText),
+		totalLines,
+		storedPath: resolved,
+		complete: true,
+		missingNote: "",
+		fileItself: true,
+		statusLine: "",
+	});
+
+	return notice ? { kind: "text", text: notice.text } : { kind: "fallback" };
 }
 
 export default function toolResultCap(pi: ExtensionAPI): void {
@@ -269,24 +752,124 @@ export default function toolResultCap(pi: ExtensionAPI): void {
 
 	pi.on("tool_result", (event, ctx) => {
 		const texts: Array<string> = [];
+		let hasNonText = false;
 
 		for (const part of event.content) {
-			if (part.type === "text") {texts.push(part.text);}
+			if (part.type === "text") {
+				texts.push(part.text);
+			} else {
+				hasNonText = true;
+			}
 		}
 
 		if (texts.length === 0) {return undefined;}
 
 		const original = texts.join("\n");
 
-		// A file or a diff the call opened passes whole, before size: pi's own 50KB
-		// limit is the only one on it. The command text is read here, at the handler,
-		// from pi's tool input, never trusted past this point.
-		const input: unknown = event.input;
-		const command = isObject(input) && "command" in input && isString(input.command) ? input.command : undefined;
+		// The replacement for the result's text: the first text part carries it, later
+		// text parts drop, and non-text parts pass through beside it. Omitting
+		// structuredContent is deliberate: the notice no longer matches what it
+		// described, so pi drops it rather than sending both.
+		const withText = (replacement: string) => {
+			const content: typeof event.content = [];
+			let replaced = false;
 
-		if (opensFileOrDiff({ toolName: event.toolName, command })) {return undefined;}
+			for (const part of event.content) {
+				if (part.type === "text") {
+					if (!replaced) {
+						content.push({ type: "text", text: replacement });
+						replaced = true;
+					}
+				} else {
+					content.push(part);
+				}
+			}
 
-		if (byteLength(original) <= CAP) {return undefined;}
+			return { content };
+		};
+
+		// Pi's answer for an image it could not show is a short text note with no image
+		// part: passing it on beats answering it with the file's raw bytes.
+		const isImageNote = original.startsWith("Read image file");
+
+		if (event.toolName === "read" && !hasNonText && !isImageNote) {
+			const outcome = readOutcome(event.input, ctx.cwd, original);
+
+			if (outcome.kind === "pass") {return undefined;}
+
+			if (outcome.kind === "text") {return withText(outcome.text);}
+		}
+
+		const cut: PiCut = { truncated: false };
+		const details: unknown = event.details;
+
+		if (isObject(details)) {
+			if ("fullOutputPath" in details && isString(details.fullOutputPath)) {cut.fullOutputPath = details.fullOutputPath;}
+
+			if ("fullOutputError" in details && isString(details.fullOutputError)) {cut.fullOutputError = details.fullOutputError;}
+
+			const truncation: unknown = "truncation" in details ? details.truncation : undefined;
+
+			if (isObject(truncation)) {
+				if ("truncated" in truncation && truncation.truncated === true) {cut.truncated = true;}
+
+				if ("totalLines" in truncation && isNumber(truncation.totalLines)) {cut.totalLines = truncation.totalLines;}
+
+				if ("totalBytes" in truncation && isNumber(truncation.totalBytes)) {cut.totalBytes = truncation.totalBytes;}
+
+				if ("outputLines" in truncation && isNumber(truncation.outputLines)) {cut.outputLines = truncation.outputLines;}
+			}
+		}
+
+		const suffix = piSuffixOf(original, event.toolName, event.isError);
+
+		// Pi's own showing notice is read off the text only when pi's details tell
+		// nothing about a cut, which is the timeout and abort path (pi throws, and the
+		// result's details come back empty): when details do tell of a cut they are
+		// authoritative, and output that merely resembles pi's notice is the command's own.
+		const detailsToldNothing = cut.fullOutputPath === undefined && cut.fullOutputError === undefined && cut.totalLines === undefined && !cut.truncated;
+
+		if (detailsToldNothing) {
+			if (cut.fullOutputPath === undefined) {cut.fullOutputPath = suffix.fullOutputPath;}
+
+			if (cut.fullOutputError === undefined) {cut.fullOutputError = suffix.fullOutputError;}
+
+			if (cut.totalLines === undefined) {cut.totalLines = suffix.totalLines;}
+
+			if (suffix.fullOutputPath !== undefined || suffix.fullOutputError !== undefined || suffix.totalLines !== undefined) {
+				cut.truncated = true;
+			}
+		}
+
+		let fullText = original;
+		let complete = !cut.truncated;
+		let recovered = false;
+
+		if (cut.fullOutputPath !== undefined) {
+			try {
+				fullText = readFileSync(cut.fullOutputPath, "utf8");
+				complete = true;
+				recovered = true;
+			} catch {
+				// The file pi saved cannot be read: the text this package saw is all
+				// there is, and when pi cut it the notice below says what is missing.
+				complete = !cut.truncated;
+			}
+		}
+
+		const structured: unknown = event.structuredContent;
+
+		const structuredStatus = isObject(structured) && "exit_code" in structured && isNumber(structured.exit_code)
+			? `Command exited with code ${structured.exit_code}`
+			: "";
+
+		const recoveredStatus = event.isError ? (suffix.statusLine !== "" ? suffix.statusLine : structuredStatus) : "";
+
+		if (complete && byteLength(fullText) <= LIMIT) {
+			if (!recovered) {return undefined;}
+
+			return withText(fullText + (recoveredStatus !== "" ? `\n\n${recoveredStatus}` : ""));
+		}
 
 		storedCount += 1;
 
@@ -303,29 +886,26 @@ export default function toolResultCap(pi: ExtensionAPI): void {
 
 		try {
 			mkdirSync(folder, { recursive: true });
-			writeFileSync(storedPath, original, "utf8");
+			writeFileSync(storedPath, fullText, "utf8");
 		} catch {
 			return undefined;
 		}
 
-		const preview = previewOf(original, storedPath);
-		const content: typeof event.content = [];
-		let replaced = false;
+		const shownTotalLines = lineCount(fullText);
 
-		for (const part of event.content) {
-			if (part.type === "text") {
-				if (!replaced) {
-					content.push({ type: "text", text: preview });
-					replaced = true;
-				}
-			} else {
-				content.push(part);
-			}
-		}
+		const notice = noticeOf({
+			shownText: fullText,
+			totalBytes: complete ? byteLength(fullText) : (cut.totalBytes ?? byteLength(fullText)),
+			totalLines: complete ? shownTotalLines : (cut.totalLines ?? shownTotalLines),
+			storedPath,
+			complete,
+			missingNote: complete ? "" : missingNoteOf(cut),
+			fileItself: false,
+			statusLine: recovered ? recoveredStatus : "",
+		});
 
-		// Omitting structuredContent is deliberate: the preview no longer matches what
-		// it described, so pi drops it rather than sending both the preview and the
-		// whole result's machine-readable form.
-		return { content };
+		if (!notice) {return undefined;}
+
+		return withText(notice.text);
 	});
 }

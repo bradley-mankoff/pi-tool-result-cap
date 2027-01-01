@@ -1,16 +1,19 @@
 # pi-tool-result-cap
 
-A tool result over 16KB is stored whole in a file, and the agent sees its first and last lines, so one noisy command does not fill the conversation.
+One limit on every tool result: 48,000 bytes. A result over the limit is stored whole in a file, and the agent sees a notice of at most 16,384 bytes instead, so one noisy command does not fill the conversation. There is no exception for a file or a diff the agent opens by name: what it asks for by name comes whole up to the limit, and past the limit the notice says what is hidden and where the whole of it is.
 
-pi lets a tool result of up to 50KB into the conversation, where it stays and is sent again with every later request. Most of a long test log or search listing is never needed. With this package the agent gets a preview of at most 16KB instead. The preview holds:
+The notice holds:
 
 - the first lines and the last lines, so the error at the end of a failed command stays visible;
-- the size in bytes, the number of lines and the path of the stored file;
-- how to get more from that file with `grep`, `wc`, `head` and `tail`, and the advice to hand a synthesis of the whole result to a Scout, meaning a sub-agent that reads it and reports back.
+- between them, a list of at most 4,096 bytes of what the hidden part holds, with line numbers: a diff's file names first, then labels printed between commands, then headings, so a script's `#` comment lines cannot crowd the labels out. A run of neighbouring `#` lines lists once, and a tier with more landmarks than fit is spread over the hidden part rather than filled from its top. Text holding no such line says how many lines are hidden;
+- the size in bytes, the number of lines, and the path of the file holding the whole result;
+- how to get more out of that file with `grep`, `wc`, `head`, `tail` and `sed`.
 
-**A file or a diff the agent opens passes whole**, up to pi's own 50KB limit. That covers pi's read tool, and shell commands that only print a file or a diff: `cat`, `head`, `tail`, `nl`, `sed -n`, `git diff`, `git show` and `gh pr diff`, also after a `cd`, between `echo` labels, or piped into `head`, `tail`, `nl` or `sed -n`. A command that also runs anything else is capped. So the agent can open a stored result whole when it needs to.
+Where pi itself cut a result before this package saw it — a command printing more than pi passes on, for instance — the whole result is recovered from the full output pi saved, so the file the notice names holds everything, including the part pi cut. Where the whole could not be recovered, the notice says what is missing from its file instead of claiming it holds everything. Where nothing could be stored, the result passes on as it came: nothing is blocked.
 
-A result of 16KB or less is not touched. Images pass through beside the preview. Stored files go to the system's scratch area (`$TMPDIR`), one folder per session, outside the working tree. There is nothing to set.
+A file opened with pi's read tool gets the same notice, but naming the file itself, which holds the whole file. Reading on from a line (`offset`) then gives whole pages of the file up to the limit, each naming the line to go on from, so the pages put together equal the file.
+
+A result of 48,000 bytes or less reaches the agent whole. Where pi cut it by lines, this package restores it whole from the saved full output or the file itself, in place of pi's showing of it. Images pass through beside the notice. Stored files go to the system's scratch area (`$TMPDIR`), one folder per session, outside the working tree. There is nothing to set.
 
 Install: `pi install git:github.com/bradley-mankoff/pi-tool-result-cap`
 
@@ -21,4 +24,4 @@ npm ci
 npm run check
 ```
 
-The check runs the linter, the type checker and the tests. The tests start real pi sessions against a scripted model, so they need no login; they also use `git` and `python3`.
+The check runs the linter, the type checker and the tests. The tests start real pi sessions against a scripted model, so they need no login; they also use `git`, `python3` and ripgrep (for pi's grep tool).

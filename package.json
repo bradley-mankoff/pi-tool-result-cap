@@ -1,7 +1,7 @@
 {
   "name": "pi-tool-result-cap",
   "version": "0.1.0",
-  "description": "A 16KB cap on pi's tool results: a larger one is stored whole in a file and the agent sees its first and last lines.",
+  "description": "A 48,000-byte limit on pi's tool results: a longer one is stored whole in a file and the agent sees a notice with its first and last lines and what the hidden part holds.",
   "license": "MIT",
   "type": "module",
   "keywords": ["pi-package"],
